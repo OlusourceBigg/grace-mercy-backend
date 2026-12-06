@@ -1,109 +1,171 @@
-const Member = require('../models/Member');
+const User = require('../models/User');
 const jwt = require('jsonwebtoken');
-const { sendTermiiSMS } = require('../services/notificationService');
+const { sendWhatsAppNotification } = require('../services/termii');
 
-const generateToken = (id) => {
-  return jwt.sign({ id }, process.env.JWT_SECRET || 'grace_mercy_default_secret_2026', {
-    expiresIn: '30d',
-  });
+const generateToken = (user) => {
+  return jwt.sign(
+    { id: user._id, role: user.role, memberId: user.memberId },
+    process.env.JWT_SECRET || 'secret_key',
+    { expiresIn: '30d' }
+  );
 };
 
-const register = async (req, res) => {
+// @desc    Register a new member
+// @route   POST /api/auth/register
+exports.register = async (req, res) => {
   try {
     const { fullName, email, phone, password } = req.body;
 
     if (!fullName || !email || !phone || !password) {
-      return res.status(400).json({ message: 'All fields are required' });
+      return res.status(400).json({ message: 'All fields are required.' });
     }
 
-    const memberExists = await Member.findOne({
-      $or: [{ email: email.toLowerCase() }, { phone }],
-    });
-
-    if (memberExists) {
-      return res.status(400).json({ message: 'Member with this email or phone already exists' });
+    const existingUser = await User.findOne({ $or: [{ email }, { phone }] });
+    if (existingUser) {
+      return res.status(400).json({ message: 'User with this email or phone already exists.' });
     }
 
-    const memberCount = await Member.countDocuments();
-    const memberId = `GM-2026-${String(memberCount + 101).padStart(3, '0')}`;
+    const count = await User.countDocuments();
+    const memberId = `GM-2026-${101 + count}`;
 
-    const member = await Member.create({
+    const user = await User.create({
       fullName,
-      email: email.toLowerCase(),
+      email,
       phone,
       password,
       memberId,
-      role: 'Member',
     });
 
-    // Send SMS Notification
-    await sendTermiiSMS(
-      phone,
-      `Welcome to Grace & Mercy Coop, ${fullName}! Your Member ID is ${memberId}.`
-    );
+    const token = generateToken(user);
+
+    // Welcome Alert
+    const welcomeMsg = `Welcome to Grace & Mercy Cooperative Society, ${user.fullName}! Your Member ID is ${user.memberId}.`;
+    sendWhatsAppNotification(user.phone, welcomeMsg);
 
     res.status(201).json({
-      _id: member._id,
-      fullName: member.fullName,
-      email: member.email,
-      phone: member.phone,
-      memberId: member.memberId,
-      role: member.role,
-      token: generateToken(member._id),
+      token,
+      id: user._id,
+      fullName: user.fullName,
+      email: user.email,
+      phone: user.phone,
+      memberId: user.memberId,
+      role: user.role,
+      kycStatus: user.kycStatus,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error('Registration Error:', error);
+    res.status(500).json({ message: 'Server error during registration.' });
   }
 };
 
-const login = async (req, res) => {
+// @desc    Authenticate user & get token
+// @route   POST /api/auth/login
+exports.login = async (req, res) => {
   try {
     const { identifier, password } = req.body;
 
     if (!identifier || !password) {
-      return res.status(400).json({ message: 'Please provide identifier and password' });
+      return res.status(400).json({ message: 'Identifier and password are required.' });
     }
 
-    const member = await Member.findOne({
+    const user = await User.findOne({
       $or: [
-        { email: identifier.toLowerCase() },
-        { memberId: identifier.toUpperCase() },
-        { phone: identifier },
+        { email: identifier.trim() },
+        { phone: identifier.trim() },
+        { memberId: identifier.trim() },
       ],
     });
 
-    if (member && (await member.matchPassword(password))) {
-      res.json({
-        _id: member._id,
-        fullName: member.fullName,
-        email: member.email,
-        phone: member.phone,
-        memberId: member.memberId,
-        role: member.role,
-        kycStatus: member.kycStatus,
-        token: generateToken(member._id),
-      });
-    } else {
-      res.status(401).json({ message: 'Invalid credentials or password' });
+    if (!user || !(await user.comparePassword(password))) {
+      return res.status(401).json({ message: 'Invalid credentials or password.' });
     }
+
+    const token = generateToken(user);
+
+    res.json({
+      token,
+      id: user._id,
+      fullName: user.fullName,
+      email: user.email,
+      phone: user.phone,
+      memberId: user.memberId,
+      role: user.role,
+      kycStatus: user.kycStatus,
+    });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error('Login Error:', error);
+    res.status(500).json({ message: 'Server error during login.' });
   }
 };
 
-const getMe = async (req, res) => {
+// @desc    Get current member profile and KYC
+// @route   GET /api/auth/profile
+exports.getProfile = async (req, res) => {
   try {
-    const member = await Member.findById(req.member._id).select('-password');
-    res.json(member);
+    const user = await User.findById(req.user.id).select('-password');
+    if (!user) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
+    res.json(user);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error('Profile fetch error:', error);
+    res.status(500).json({ message: 'Failed to retrieve profile details.' });
   }
 };
 
-module.exports = {
-  register,
-  login,
-  getMe,
-  registerMember: register,
-  loginMember: login,
+// @desc    Update profile and submit KYC details
+// @route   PUT /api/auth/kyc
+exports.updateKyc = async (req, res) => {
+  try {
+    const { address, nin, nextOfKin, bankDetails } = req.body;
+    const user = await User.findById(req.user.id);
+
+    if (!user) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
+
+    if (address !== undefined) user.address = address;
+    if (nin !== undefined) user.nin = nin;
+    if (nextOfKin) {
+      user.nextOfKin = {
+        name: nextOfKin.name || user.nextOfKin.name,
+        relationship: nextOfKin.relationship || user.nextOfKin.relationship,
+        phone: nextOfKin.phone || user.nextOfKin.phone,
+      };
+    }
+    if (bankDetails) {
+      user.bankDetails = {
+        bankName: bankDetails.bankName || user.bankDetails.bankName,
+        accountNumber: bankDetails.accountNumber || user.bankDetails.accountNumber,
+        accountName: bankDetails.accountName || user.bankDetails.accountName,
+      };
+    }
+
+    // Auto-verify if all required identification points are provided
+    if (user.nin && user.bankDetails?.accountNumber && user.nextOfKin?.phone) {
+      user.kycStatus = 'Verified';
+    }
+
+    await user.save();
+
+    res.json({
+      message: 'KYC information saved successfully.',
+      user: {
+        id: user._id,
+        fullName: user.fullName,
+        email: user.email,
+        phone: user.phone,
+        memberId: user.memberId,
+        role: user.role,
+        address: user.address,
+        nin: user.nin,
+        nextOfKin: user.nextOfKin,
+        bankDetails: user.bankDetails,
+        kycStatus: user.kycStatus,
+      },
+    });
+  } catch (error) {
+    console.error('KYC update error:', error);
+    res.status(500).json({ message: 'Failed to update KYC information.' });
+  }
 };

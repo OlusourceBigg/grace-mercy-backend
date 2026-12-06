@@ -19,6 +19,7 @@ app.use('/api/auth', require('./src/routes/authRoutes'));
 app.use('/api/coop', require('./src/routes/coopRoutes'));
 app.use('/api/loans', require('./src/routes/loanRoutes'));
 app.use('/api/admin', require('./src/routes/adminRoutes'));
+app.use('/api/payments', require('./src/routes/paymentRoutes'));
 
 // Health Check & Root Endpoints
 app.get('/', (req, res) => {
