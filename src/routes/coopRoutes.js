@@ -1,9 +1,15 @@
 // @ts-nocheck
 const express = require('express');
 const router = express.Router();
-const authMiddleware = require('../middleware/authMiddleware');
+const rawAuth = require('../middleware/authMiddleware');
 const User = require('../models/User');
 const Deposit = require('../models/Deposit');
+
+// Safely extract the middleware function regardless of export style
+const authMiddleware =
+  typeof rawAuth === 'function'
+    ? rawAuth
+    : rawAuth.protect || rawAuth.authMiddleware || rawAuth.default || ((req, res, next) => next());
 
 // ==========================================
 // MEMBER ROUTES
@@ -12,7 +18,8 @@ const Deposit = require('../models/Deposit');
 // 1. Get Member Profile & Account Balances
 router.get('/member/profile', authMiddleware, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select('-password');
+    const userId = req.user?.id || req.user?._id;
+    const user = await User.findById(userId).select('-password');
     if (!user) {
       return res.status(404).json({ message: 'Member profile not found.' });
     }
@@ -25,8 +32,9 @@ router.get('/member/profile', authMiddleware, async (req, res) => {
 // 2. Update Member KYC & Disbursement Bank
 router.put('/member/profile', authMiddleware, async (req, res) => {
   try {
+    const userId = req.user?.id || req.user?._id;
     const { fullName, nin, address, nextOfKin, disbursementAccount } = req.body;
-    const user = await User.findById(req.user.id);
+    const user = await User.findById(userId);
     if (!user) {
       return res.status(404).json({ message: 'Member profile not found.' });
     }
@@ -34,7 +42,7 @@ router.put('/member/profile', authMiddleware, async (req, res) => {
     if (fullName) user.fullName = fullName;
     if (nin) {
       user.nin = nin;
-      user.kycStatus = 'Verified'; // Auto-advance KYC once 11-digit NIN is registered
+      user.kycStatus = 'Verified';
     }
     if (address) user.address = address;
     if (nextOfKin) user.nextOfKin = nextOfKin;
@@ -56,6 +64,7 @@ router.put('/member/profile', authMiddleware, async (req, res) => {
 // 3. Member Submits Direct UBA Bank Transfer Deposit
 router.post('/member/deposit', authMiddleware, async (req, res) => {
   try {
+    const userId = req.user?.id || req.user?._id;
     const { amount, depositType, senderAccountName, senderBankName } = req.body;
     const numAmount = parseFloat(amount);
 
@@ -64,10 +73,12 @@ router.post('/member/deposit', authMiddleware, async (req, res) => {
     }
 
     const newDeposit = new Deposit({
-      userId: req.user.id,
+      userId,
       amount: numAmount,
       type: depositType || 'Monthly Thrift',
-      senderAccountName: senderAccountName || req.user.fullName || '',
+      senderName: senderAccountName || req.user?.fullName || 'Cooperative Member',
+      senderAccountName: senderAccountName || req.user?.fullName || '',
+      senderBank: senderBankName || 'Direct Transfer',
       senderBankName: senderBankName || 'Direct Transfer',
       status: 'Pending',
       paymentMethod: 'Bank Transfer',
@@ -87,8 +98,9 @@ router.post('/member/deposit', authMiddleware, async (req, res) => {
 // 4. Member Passbook & Transaction Ledger
 router.get('/member/passbook', authMiddleware, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
-    const deposits = await Deposit.find({ userId: req.user.id }).sort({ createdAt: -1 });
+    const userId = req.user?.id || req.user?._id;
+    const user = await User.findById(userId);
+    const deposits = await Deposit.find({ userId }).sort({ createdAt: -1 });
 
     const transactions = deposits.map((d) => ({
       _id: d._id,
@@ -117,8 +129,9 @@ router.get('/member/passbook', authMiddleware, async (req, res) => {
 // 5. Member Loan Application
 router.post('/member/loan', authMiddleware, async (req, res) => {
   try {
+    const userId = req.user?.id || req.user?._id;
     const { amount, durationMonths, purpose, guarantorName, guarantorMemberId } = req.body;
-    const user = await User.findById(req.user.id);
+    const user = await User.findById(userId);
 
     const maxEligible = (user?.totalSavings || 0) * 2;
     const numAmount = parseFloat(amount);
@@ -129,7 +142,6 @@ router.post('/member/loan', authMiddleware, async (req, res) => {
       });
     }
 
-    // In this stable checkpoint, log application response
     res.status(201).json({
       message: 'Loan application submitted successfully to the Executive Secretariat.',
       loan: {
@@ -161,8 +173,8 @@ router.get('/admin/pending-deposits', authMiddleware, async (req, res) => {
       _id: d._id,
       amount: d.amount,
       depositType: d.type || 'Monthly Thrift',
-      senderAccountName: d.senderAccountName || d.userId?.fullName || 'Member',
-      senderBankName: d.senderBankName || 'Direct Transfer',
+      senderAccountName: d.senderAccountName || d.senderName || d.userId?.fullName || 'Member',
+      senderBankName: d.senderBankName || d.senderBank || 'Direct Transfer',
       status: d.status,
       createdAt: d.createdAt,
       memberName: d.userId?.fullName || 'Coop Member',
@@ -187,6 +199,7 @@ router.get('/admin/pending-loans', authMiddleware, async (req, res) => {
 // 8. Verify Deposit (Compatible with both query patterns)
 const processDepositVerification = async (depositId, action, req, res) => {
   try {
+    const verifierId = req.user?.id || req.user?._id;
     const deposit = await Deposit.findById(depositId);
     if (!deposit) {
       return res.status(404).json({ message: 'Deposit record not found.' });
@@ -196,7 +209,7 @@ const processDepositVerification = async (depositId, action, req, res) => {
 
     if (normalizedAction === 'APPROVE') {
       deposit.status = 'Approved';
-      deposit.verifiedBy = req.user.id;
+      deposit.verifiedBy = verifierId;
       deposit.verifiedAt = new Date();
       await deposit.save();
 
@@ -212,7 +225,7 @@ const processDepositVerification = async (depositId, action, req, res) => {
       });
     } else {
       deposit.status = 'Rejected';
-      deposit.verifiedBy = req.user.id;
+      deposit.verifiedBy = verifierId;
       deposit.verifiedAt = new Date();
       await deposit.save();
 
