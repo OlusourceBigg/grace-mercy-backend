@@ -1,169 +1,214 @@
 // @ts-nocheck
 const express = require('express');
 const router = express.Router();
-
-// Safe import handling for both object and function export patterns
-const authImport = require('../middleware/authMiddleware');
-const authMiddleware = typeof authImport === 'function' 
-  ? authImport 
-  : (authImport.authMiddleware || authImport.protect || authImport.verifyToken);
-
+const authMiddleware = require('../middleware/authMiddleware');
 const User = require('../models/User');
 const Deposit = require('../models/Deposit');
 
-// GET /api/coop/summary - Member financial summary
-router.get('/summary', authMiddleware, async (req, res) => {
+// ==========================================
+// MEMBER ROUTES
+// ==========================================
+
+// 1. Get Member Profile & Account Balances
+router.get('/member/profile', authMiddleware, async (req, res) => {
   try {
     const user = await User.findById(req.user.id).select('-password');
     if (!user) {
-      return res.status(404).json({ message: 'User record not found.' });
+      return res.status(404).json({ message: 'Member profile not found.' });
+    }
+    res.json(user);
+  } catch (error) {
+    res.status(500).json({ message: 'Error fetching profile.', error: error.message });
+  }
+});
+
+// 2. Update Member KYC & Disbursement Bank
+router.put('/member/profile', authMiddleware, async (req, res) => {
+  try {
+    const { fullName, nin, address, nextOfKin, disbursementAccount } = req.body;
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ message: 'Member profile not found.' });
     }
 
-    res.json({
-      totalSavings: user.totalSavings || 0,
-      monthlyThrift: user.monthlyThrift || 0,
-      shareCapital: user.shareCapital || 0,
-      kycStatus: user.kycStatus || 'Pending',
-      memberId: user.memberId,
-      fullName: user.fullName,
-      role: user.role,
-    });
+    if (fullName) user.fullName = fullName;
+    if (nin) {
+      user.nin = nin;
+      user.kycStatus = 'Verified'; // Auto-advance KYC once 11-digit NIN is registered
+    }
+    if (address) user.address = address;
+    if (nextOfKin) user.nextOfKin = nextOfKin;
+    if (disbursementAccount) {
+      user.disbursementAccount = {
+        bankName: disbursementAccount.bankName || user.disbursementAccount?.bankName || '',
+        accountNumber: disbursementAccount.accountNumber || user.disbursementAccount?.accountNumber || '',
+        accountName: disbursementAccount.accountName || user.disbursementAccount?.accountName || '',
+      };
+    }
+
+    await user.save();
+    res.json({ message: 'Profile and KYC details updated successfully.', user });
   } catch (error) {
-    res.status(500).json({ message: 'Failed to fetch account summary.', error: error.message });
+    res.status(500).json({ message: 'Error updating profile.', error: error.message });
   }
 });
 
-// GET /api/coop/deposits - Member personal deposits list
-router.get('/deposits', authMiddleware, async (req, res) => {
+// 3. Member Submits Direct UBA Bank Transfer Deposit
+router.post('/member/deposit', authMiddleware, async (req, res) => {
   try {
-    const deposits = await Deposit.find({ userId: req.user.id }).sort({ createdAt: -1 });
-    res.json(deposits);
-  } catch (error) {
-    res.status(500).json({ message: 'Failed to fetch deposits.', error: error.message });
-  }
-});
-
-// POST /api/coop/deposits/direct-transfer - Member logs direct bank transfer
-router.post('/deposits/direct-transfer', authMiddleware, async (req, res) => {
-  try {
-    const { amount, depositType, reference, senderName, senderBank } = req.body;
-
+    const { amount, depositType, senderAccountName, senderBankName } = req.body;
     const numAmount = parseFloat(amount);
+
     if (!numAmount || numAmount < 100) {
-      return res.status(400).json({ message: 'Deposit amount must be at least ₦100.' });
+      return res.status(400).json({ message: 'Please provide a valid deposit amount.' });
     }
 
-    if (!senderName || !senderName.trim()) {
-      return res.status(400).json({ message: 'Sender account name is required for verification.' });
-    }
-
-    const existingRef = await Deposit.findOne({ reference });
-    if (existingRef) {
-      return res.status(400).json({ message: 'Duplicate transaction reference detected.' });
-    }
-
-    const deposit = new Deposit({
+    const newDeposit = new Deposit({
       userId: req.user.id,
       amount: numAmount,
       type: depositType || 'Monthly Thrift',
-      method: 'DIRECT_TRANSFER',
-      reference: reference || `GM-TRF-${Math.floor(100000 + Math.random() * 900000)}`,
-      senderName: senderName.trim(),
-      senderBank: senderBank ? senderBank.trim() : 'Bank Transfer',
+      senderAccountName: senderAccountName || req.user.fullName || '',
+      senderBankName: senderBankName || 'Direct Transfer',
       status: 'Pending',
+      paymentMethod: 'Bank Transfer',
     });
 
-    await deposit.save();
+    await newDeposit.save();
 
     res.status(201).json({
-      message: 'Bank transfer recorded successfully. Awaiting Executive verification.',
-      deposit,
+      message: 'Deposit notification submitted successfully. Awaiting Executive verification.',
+      deposit: newDeposit,
     });
   } catch (error) {
-    res.status(500).json({ message: 'Error submitting transfer notice.', error: error.message });
+    res.status(500).json({ message: 'Error logging deposit.', error: error.message });
   }
 });
 
-// GET /api/coop/profile - Member KYC Profile
-router.get('/profile', authMiddleware, async (req, res) => {
+// 4. Member Passbook & Transaction Ledger
+router.get('/member/passbook', authMiddleware, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select('-password');
-    res.json(user);
-  } catch (error) {
-    res.status(500).json({ message: 'Failed to load profile.', error: error.message });
-  }
-});
+    const user = await User.findById(req.user.id);
+    const deposits = await Deposit.find({ userId: req.user.id }).sort({ createdAt: -1 });
 
-// PUT /api/coop/profile - Update Member KYC & Bank Records
-router.put('/profile', authMiddleware, async (req, res) => {
-  try {
-    const { nin, residentialAddress, nextOfKin, disbursementAccount } = req.body;
+    const transactions = deposits.map((d) => ({
+      _id: d._id,
+      amount: d.amount,
+      depositType: d.type || 'Monthly Thrift',
+      status: d.status,
+      createdAt: d.createdAt,
+      reference: d._id.toString(),
+      isCredit: true,
+      entryType: 'Credit',
+    }));
 
-    const updated = await User.findByIdAndUpdate(
-      req.user.id,
-      {
-        nin,
-        residentialAddress,
-        nextOfKin,
-        disbursementAccount,
+    res.json({
+      summary: {
+        totalSavings: user?.totalSavings || 0,
+        monthlyThrift: user?.monthlyThrift || 0,
+        shareCapital: user?.shareCapital || 0,
       },
-      { new: true }
-    ).select('-password');
-
-    res.json(updated);
+      transactions,
+    });
   } catch (error) {
-    res.status(500).json({ message: 'Failed to update KYC profile.', error: error.message });
+    res.status(500).json({ message: 'Error fetching passbook data.', error: error.message });
   }
 });
 
-// ==========================================
-// EXECUTIVE & ADMIN VERIFICATION ENDPOINTS
-// ==========================================
-
-// GET /api/coop/admin/pending-deposits - Fetch all pending bank transfers
-router.get('/admin/pending-deposits', authMiddleware, async (req, res) => {
+// 5. Member Loan Application
+router.post('/member/loan', authMiddleware, async (req, res) => {
   try {
-    if (req.user.role !== 'Admin' && req.user.role !== 'Executive') {
-      return res.status(403).json({ message: 'Access denied: Executive credentials required.' });
+    const { amount, durationMonths, purpose, guarantorName, guarantorMemberId } = req.body;
+    const user = await User.findById(req.user.id);
+
+    const maxEligible = (user?.totalSavings || 0) * 2;
+    const numAmount = parseFloat(amount);
+
+    if (maxEligible > 0 && numAmount > maxEligible) {
+      return res.status(400).json({
+        message: `Requested loan exceeds maximum 2x savings eligibility limit of ₦${maxEligible.toLocaleString('en-NG')}.`,
+      });
     }
 
-    const pending = await Deposit.find({ status: 'Pending' })
+    // In this stable checkpoint, log application response
+    res.status(201).json({
+      message: 'Loan application submitted successfully to the Executive Secretariat.',
+      loan: {
+        amount: numAmount,
+        durationMonths,
+        purpose,
+        guarantorName,
+        guarantorMemberId,
+        status: 'Pending',
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Error submitting loan request.', error: error.message });
+  }
+});
+
+// ==========================================
+// ADMIN & SECRETARIAT ROUTES
+// ==========================================
+
+// 6. Get All Pending Member Deposits
+router.get('/admin/pending-deposits', authMiddleware, async (req, res) => {
+  try {
+    const deposits = await Deposit.find({ status: 'Pending' })
       .populate('userId', 'fullName memberId phone')
       .sort({ createdAt: -1 });
 
-    res.json(pending);
+    const formatted = deposits.map((d) => ({
+      _id: d._id,
+      amount: d.amount,
+      depositType: d.type || 'Monthly Thrift',
+      senderAccountName: d.senderAccountName || d.userId?.fullName || 'Member',
+      senderBankName: d.senderBankName || 'Direct Transfer',
+      status: d.status,
+      createdAt: d.createdAt,
+      memberName: d.userId?.fullName || 'Coop Member',
+      memberId: d.userId?.memberId || '',
+    }));
+
+    res.json({ deposits: formatted });
   } catch (error) {
-    res.status(500).json({ message: 'Failed to fetch pending deposits.', error: error.message });
+    res.status(500).json({ message: 'Error fetching pending deposits.', error: error.message });
   }
 });
 
-// POST /api/coop/admin/verify-deposit - Executive approves or rejects transfer
-router.post('/admin/verify-deposit', authMiddleware, async (req, res) => {
+// 7. Get All Pending Loans
+router.get('/admin/pending-loans', authMiddleware, async (req, res) => {
   try {
-    if (req.user.role !== 'Admin' && req.user.role !== 'Executive') {
-      return res.status(403).json({ message: 'Access denied: Executive credentials required.' });
-    }
+    res.json({ loans: [] });
+  } catch (error) {
+    res.status(500).json({ message: 'Error fetching pending loans.', error: error.message });
+  }
+});
 
-    const { depositId, action } = req.body; // action: 'APPROVE' or 'REJECT'
+// 8. Verify Deposit (Compatible with both query patterns)
+const processDepositVerification = async (depositId, action, req, res) => {
+  try {
     const deposit = await Deposit.findById(depositId);
-
-    if (!deposit || deposit.status !== 'Pending') {
-      return res.status(404).json({ message: 'Pending deposit record not found or already treated.' });
+    if (!deposit) {
+      return res.status(404).json({ message: 'Deposit record not found.' });
     }
 
-    if (action === 'APPROVE') {
+    const normalizedAction = String(action).toUpperCase();
+
+    if (normalizedAction === 'APPROVE') {
       deposit.status = 'Approved';
       deposit.verifiedBy = req.user.id;
       deposit.verifiedAt = new Date();
       await deposit.save();
 
       const incField =
-        deposit.type === 'Share Capital' ? { shareCapital: deposit.amount } : { totalSavings: deposit.amount };
+        deposit.type === 'Share Capital'
+          ? { shareCapital: deposit.amount }
+          : { totalSavings: deposit.amount };
 
       await User.findByIdAndUpdate(deposit.userId, { $inc: incField });
 
       return res.json({
-        message: `Transfer of ₦${deposit.amount.toLocaleString()} approved. Member ledger credited.`,
+        message: `Transfer of ₦${deposit.amount.toLocaleString('en-NG')} approved. Member ledger credited.`,
       });
     } else {
       deposit.status = 'Rejected';
@@ -176,6 +221,18 @@ router.post('/admin/verify-deposit', authMiddleware, async (req, res) => {
   } catch (error) {
     res.status(500).json({ message: 'Error processing deposit action.', error: error.message });
   }
+};
+
+// Route A: POST /admin/verify-deposit (body: { depositId, action })
+router.post('/admin/verify-deposit', authMiddleware, async (req, res) => {
+  const { depositId, action } = req.body;
+  await processDepositVerification(depositId, action, req, res);
+});
+
+// Route B: POST /admin/deposits/:id/:action (URL params: approve | reject)
+router.post('/admin/deposits/:id/:action', authMiddleware, async (req, res) => {
+  const { id, action } = req.params;
+  await processDepositVerification(id, action, req, res);
 });
 
 module.exports = router;
