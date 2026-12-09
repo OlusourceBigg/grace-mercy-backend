@@ -11,30 +11,36 @@ const DepositSchema = new mongoose.Schema(
     amount: {
       type: Number,
       required: true,
+      min: 100,
     },
     type: {
       type: String,
-      enum: ['Monthly Thrift', 'Share Capital', 'Voluntary Savings'],
       default: 'Monthly Thrift',
+      trim: true,
     },
-    method: {
+    paymentMethod: {
       type: String,
-      enum: ['DIRECT_TRANSFER', 'CASH_SECRETARIAT'],
-      default: 'DIRECT_TRANSFER',
-    },
-    reference: {
-      type: String,
-      required: true,
-      unique: true,
+      default: 'Bank Transfer',
+      trim: true,
     },
     senderName: {
       type: String,
-      required: true,
+      default: 'Cooperative Member',
+      trim: true,
+    },
+    senderAccountName: {
+      type: String,
+      default: '',
       trim: true,
     },
     senderBank: {
       type: String,
       default: 'Bank Transfer',
+      trim: true,
+    },
+    senderBankName: {
+      type: String,
+      default: 'Direct Transfer',
       trim: true,
     },
     status: {
@@ -52,5 +58,22 @@ const DepositSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+// Sync alias fields automatically before validation/saving
+DepositSchema.pre('validate', function (next) {
+  if (!this.senderName && this.senderAccountName) {
+    this.senderName = this.senderAccountName;
+  }
+  if (!this.senderAccountName && this.senderName) {
+    this.senderAccountName = this.senderName;
+  }
+  if (!this.senderBank && this.senderBankName) {
+    this.senderBank = this.senderBankName;
+  }
+  if (!this.senderBankName && this.senderBank) {
+    this.senderBankName = this.senderBank;
+  }
+  next();
+});
 
 module.exports = mongoose.model('Deposit', DepositSchema);

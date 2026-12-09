@@ -1,3 +1,4 @@
+// @ts-nocheck
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
@@ -8,18 +9,18 @@ const UserSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
-    email: {
-      type: String,
-      required: true,
-      unique: true,
-      trim: true,
-      lowercase: true,
-    },
     phone: {
       type: String,
       required: true,
       unique: true,
       trim: true,
+    },
+    // Optional & sparse so registration without email succeeds
+    email: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: '',
     },
     password: {
       type: String,
@@ -27,52 +28,88 @@ const UserSchema = new mongoose.Schema(
     },
     memberId: {
       type: String,
-      required: true,
       unique: true,
+      trim: true,
     },
     role: {
       type: String,
       enum: ['Member', 'Admin', 'Executive'],
       default: 'Member',
     },
-    address: {
+    adminTitle: {
       type: String,
       default: '',
     },
-    nin: {
-      type: String,
-      default: '',
+    // Cooperative Account Ledger Balances
+    totalSavings: {
+      type: Number,
+      default: 0,
     },
-    nextOfKin: {
-      name: { type: String, default: '' },
-      relationship: { type: String, default: '' },
-      phone: { type: String, default: '' },
+    monthlyThrift: {
+      type: Number,
+      default: 10000,
     },
-    bankDetails: {
-      bankName: { type: String, default: '' },
-      accountNumber: { type: String, default: '' },
-      accountName: { type: String, default: '' },
+    shareCapital: {
+      type: Number,
+      default: 0,
     },
+    // KYC Verification Records
     kycStatus: {
       type: String,
       enum: ['Pending', 'Verified', 'Rejected'],
       default: 'Pending',
     },
+    nin: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    address: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    nextOfKin: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    // Payout / Disbursement Settlement Account
+    disbursementAccount: {
+      bankName: { type: String, default: '' },
+      accountNumber: { type: String, default: '' },
+      accountName: { type: String, default: '' },
+    },
   },
   { timestamps: true }
 );
 
-// Encrypt password before saving
-UserSchema.pre('save', async function (next) {
-  if (!this.isModified('password')) return next();
-  const salt = await bcrypt.genSalt(10);
-  this.password = await bcrypt.hash(this.password, salt);
+// Auto-generate official Member ID before initial creation
+UserSchema.pre('validate', async function (next) {
+  if (!this.memberId) {
+    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+    this.memberId = `GM-2026-${randomSuffix}`;
+  }
   next();
 });
 
-// Compare password method
-UserSchema.methods.comparePassword = async function (enteredPassword) {
-  return await bcrypt.compare(enteredPassword, this.password);
+// Protect password hashing: only re-hash when password field is modified
+UserSchema.pre('save', async function (next) {
+  if (!this.isModified('password')) {
+    return next();
+  }
+  try {
+    const salt = await bcrypt.genSalt(10);
+    this.password = await bcrypt.hash(this.password, salt);
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Password comparison helper method
+UserSchema.methods.comparePassword = async function (candidatePassword) {
+  return await bcrypt.compare(candidatePassword, this.password);
 };
 
 module.exports = mongoose.model('User', UserSchema);
