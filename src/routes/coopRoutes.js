@@ -1,9 +1,27 @@
 // @ts-nocheck
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const rawAuth = require('../middleware/authMiddleware');
 const User = require('../models/User');
 const Deposit = require('../models/Deposit');
+
+let Loan = null;
+try {
+  Loan = require('../models/Loan');
+} catch {
+  Loan = null;
+}
+
+const getLoansCollection = () => mongoose.connection.collection('loans');
+
+const toObjectId = (id) => {
+  try {
+    return new mongoose.Types.ObjectId(id);
+  } catch {
+    return id;
+  }
+};
 
 // Safely extract middleware functions regardless of export style
 const authMiddleware =
@@ -69,7 +87,10 @@ router.put('/member/profile', authMiddleware, async (req, res) => {
     if (fullName) user.fullName = fullName;
     if (nin) {
       user.nin = nin;
-      user.kycStatus = 'Verified';
+      // Leave pending for Executive approval unless already verified
+      if (user.kycStatus !== 'Verified' && user.kycStatus !== 'Approved') {
+        user.kycStatus = 'Pending';
+      }
     }
     if (address) user.address = address;
     if (nextOfKin) user.nextOfKin = nextOfKin;
@@ -82,7 +103,7 @@ router.put('/member/profile', authMiddleware, async (req, res) => {
     }
 
     await user.save();
-    res.json({ message: 'Profile and KYC details updated successfully.', user });
+    res.json({ message: 'Profile and KYC details submitted for Executive review.', user });
   } catch (error) {
     res.status(500).json({ message: 'Error updating profile.', error: error.message });
   }
@@ -159,7 +180,7 @@ router.get('/member/passbook', authMiddleware, async (req, res) => {
   }
 });
 
-// 5. Member Loan Application
+// 5. Member Loan Application (persisted to MongoDB)
 router.post('/member/loan', authMiddleware, async (req, res) => {
   try {
     const userId = req.user?.id || req.user?._id;
@@ -169,22 +190,38 @@ router.post('/member/loan', authMiddleware, async (req, res) => {
     const maxEligible = (user?.totalSavings || 0) * 2;
     const numAmount = parseFloat(amount);
 
+    if (!numAmount || numAmount < 5000) {
+      return res.status(400).json({ message: 'Minimum cooperative loan application is ₦5,000.' });
+    }
+
     if (maxEligible > 0 && numAmount > maxEligible) {
       return res.status(400).json({
         message: `Requested loan exceeds maximum 2x savings eligibility limit of ₦${maxEligible.toLocaleString('en-NG')}.`,
       });
     }
 
+    const now = new Date();
+    const doc = {
+      member: user?._id || toObjectId(userId),
+      userId: user?._id || toObjectId(userId),
+      memberName: user?.fullName || 'Coop Member',
+      memberId: user?.memberId || '',
+      amount: numAmount,
+      durationMonths: Number(durationMonths) || 6,
+      purpose: (purpose || '').trim(),
+      guarantorName: (guarantorName || '').trim(),
+      guarantorMemberId: (guarantorMemberId || '').trim(),
+      status: 'Pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const insertRes = await getLoansCollection().insertOne(doc);
+    const savedLoan = { _id: insertRes.insertedId, ...doc };
+
     res.status(201).json({
       message: 'Loan application submitted successfully to the Executive Secretariat.',
-      loan: {
-        amount: numAmount,
-        durationMonths,
-        purpose,
-        guarantorName,
-        guarantorMemberId,
-        status: 'Pending',
-      },
+      loan: savedLoan,
     });
   } catch (error) {
     res.status(500).json({ message: 'Error submitting loan request.', error: error.message });
@@ -298,9 +335,7 @@ router.get('/admin/deposits', authMiddleware, adminOnly, async (req, res) => {
 // 6c. Single Member Payment History for Executives
 router.get('/admin/members/:memberId/deposits', authMiddleware, adminOnly, async (req, res) => {
   try {
-    const member = await User.findOne({ memberId: req.params.memberId }).select(
-      'fullName memberId phone role totalSavings shareCapital createdAt'
-    );
+    const member = await User.findOne({ memberId: req.params.memberId }).select('-password');
     if (!member) {
       return res.status(404).json({ message: 'Member not found.' });
     }
@@ -318,12 +353,156 @@ router.get('/admin/members/:memberId/deposits', authMiddleware, adminOnly, async
   }
 });
 
-// 7. Get All Pending Loans
+// 6d. Executive Directory of All Signed-Up Members & KYC Status
+router.get('/admin/members', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const { kycStatus, search, limit = 60 } = req.query;
+    const query = {};
+
+    if (kycStatus && kycStatus !== 'All') {
+      if (kycStatus === 'Pending') {
+        query.kycStatus = { $in: ['Pending', 'Submitted', null, ''] };
+      } else if (kycStatus === 'Verified') {
+        query.kycStatus = { $in: ['Verified', 'Approved'] };
+      } else {
+        query.kycStatus = kycStatus;
+      }
+    }
+
+    if (search && search.trim()) {
+      const rx = new RegExp(search.trim(), 'i');
+      query.$or = [{ fullName: rx }, { memberId: rx }, { phone: rx }, { nin: rx }];
+    }
+
+    const safeLimit = Math.min(Math.max(Number(limit) || 60, 1), 150);
+    const [members, allUsers] = await Promise.all([
+      User.find(query).select('-password').sort({ createdAt: -1 }).limit(safeLimit),
+      User.find({}).select('kycStatus'),
+    ]);
+
+    const kycSummary = { total: allUsers.length, pending: 0, verified: 0, rejected: 0 };
+    allUsers.forEach((u) => {
+      const s = u.kycStatus || 'Pending';
+      if (s === 'Verified' || s === 'Approved') kycSummary.verified += 1;
+      else if (s === 'Rejected') kycSummary.rejected += 1;
+      else kycSummary.pending += 1;
+    });
+
+    res.json({ members, kycSummary });
+  } catch (error) {
+    res.status(500).json({ message: 'Error fetching members.', error: error.message });
+  }
+});
+
+// 6e. Approve or Reject Member KYC
+router.post('/admin/members/:id/kyc', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const verifierId = req.user?.id || req.user?._id;
+    const normalized = String(req.body?.action || '').toUpperCase();
+    if (!['APPROVE', 'REJECT'].includes(normalized)) {
+      return res.status(400).json({ message: "Action must be 'approve' or 'reject'." });
+    }
+
+    const nextKyc = normalized === 'APPROVE' ? 'Verified' : 'Rejected';
+    const updateSet = {
+      kycStatus: nextKyc,
+      kycVerifiedBy: verifierId,
+      kycVerifiedAt: new Date(),
+    };
+    if (typeof req.body?.reviewNote === 'string' && req.body.reviewNote.trim()) {
+      updateSet.kycReviewNote = req.body.reviewNote.trim();
+    }
+
+    const updated = await mongoose.connection
+      .collection('users')
+      .findOneAndUpdate(
+        { _id: toObjectId(req.params.id) },
+        { $set: updateSet },
+        { returnDocument: 'after', projection: { password: 0 } }
+      );
+
+    const memberDoc = updated?.value || updated;
+    if (!memberDoc) {
+      return res.status(404).json({ message: 'Member account not found.' });
+    }
+
+    res.json({
+      message:
+        nextKyc === 'Verified'
+          ? `KYC approved for ${memberDoc.fullName}.`
+          : `KYC rejected for ${memberDoc.fullName}.`,
+      member: memberDoc,
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Error updating member KYC.', error: error.message });
+  }
+});
+
+// 7a. Get Pending (or Filtered) Loans for Executives
 router.get('/admin/pending-loans', authMiddleware, adminOnly, async (req, res) => {
   try {
-    res.json({ loans: [] });
+    const statusFilter = req.query.status || 'Pending';
+    const filter = statusFilter === 'All' ? {} : { status: statusFilter };
+
+    let rows = [];
+    if (Loan) {
+      rows = await Loan.find(filter)
+        .populate('member', 'fullName memberId phone')
+        .sort({ createdAt: -1 })
+        .limit(60)
+        .lean();
+    } else {
+      rows = await getLoansCollection().find(filter).sort({ createdAt: -1 }).limit(60).toArray();
+    }
+
+    res.json({ loans: rows });
   } catch (error) {
-    res.status(500).json({ message: 'Error fetching pending loans.', error: error.message });
+    res.status(500).json({ message: 'Error fetching loans.', error: error.message });
+  }
+});
+
+// 7b. Approve or Reject Loan Application (Atomic status guard)
+router.post('/admin/loans/:id/:action', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const verifierId = req.user?.id || req.user?._id;
+    const normalized = String(req.params.action || '').toUpperCase();
+    if (!['APPROVE', 'REJECT'].includes(normalized)) {
+      return res.status(400).json({ message: "Action must be 'approve' or 'reject'." });
+    }
+
+    const nextStatus = normalized === 'APPROVE' ? 'Approved' : 'Rejected';
+    const updateSet = {
+      status: nextStatus,
+      approvedBy: toObjectId(verifierId),
+      reviewedAt: new Date(),
+      updatedAt: new Date(),
+    };
+    if (typeof req.body?.reviewNote === 'string' && req.body.reviewNote.trim()) {
+      updateSet.reviewNote = req.body.reviewNote.trim();
+    }
+
+    const result = await getLoansCollection().findOneAndUpdate(
+      { _id: toObjectId(req.params.id), status: 'Pending' },
+      { $set: updateSet },
+      { returnDocument: 'after' }
+    );
+
+    const loanDoc = result?.value || result;
+    if (!loanDoc) {
+      return res.status(409).json({
+        message: 'Loan application not found or has already been reviewed.',
+      });
+    }
+
+    res.json({
+      message:
+        nextStatus === 'Approved'
+          ? `Loan of ₦${Number(loanDoc.amount || 0).toLocaleString('en-NG')} approved.`
+          : 'Loan application declined.',
+      loan: loanDoc,
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Error processing loan decision.', error: error.message });
   }
 });
 
