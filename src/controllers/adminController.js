@@ -1,4 +1,4 @@
-const Member = require('../models/Member');
+const Member = require('../models/User');
 const Loan = require('../models/Loan');
 const Transaction = require('../models/Transaction');
 const { sendTermiiSMS, sendExpoPushNotification } = require('../services/notificationService');
