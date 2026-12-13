@@ -1,6 +1,7 @@
 // @ts-nocheck
 const express = require('express');
 const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
 const router = express.Router();
 const rawAuth = require('../middleware/authMiddleware');
 const User = require('../models/User');
@@ -22,6 +23,8 @@ const toObjectId = (id) => {
     return id;
   }
 };
+
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Safely extract middleware functions regardless of export style
 const authMiddleware =
@@ -59,6 +62,48 @@ const formatAdminDeposit = (d) => ({
 // ==========================================
 // MEMBER ROUTES
 // ==========================================
+
+// 0. Reset Passcode (verified via Phone / Member ID + 11-digit NIN)
+router.post('/member/reset-passcode', async (req, res) => {
+  try {
+    const { identifier, memberId, nin, newPassword } = req.body;
+    const cleanId = String(identifier || '').trim();
+    const cleanMemberId = String(memberId || '').trim();
+    const cleanNin = String(nin || '').trim();
+    const cleanPass = String(newPassword || '').trim();
+
+    if (!cleanId || !/^\d{11}$/.test(cleanNin) || cleanPass.length < 6) {
+      return res.status(400).json({
+        message: 'Provide your phone number, 11-digit NIN, and a new passcode (min 6 characters).',
+      });
+    }
+
+    const query = {
+      $or: [{ phone: cleanId }, { memberId: cleanId }],
+      nin: cleanNin,
+    };
+    if (cleanMemberId) {
+      query.memberId = new RegExp(`^${escapeRegex(cleanMemberId)}$`, 'i');
+    }
+
+    const user = await User.findOne(query);
+    if (!user) {
+      return res.status(404).json({
+        message: 'No member matched those verification details. Check your phone, Member ID, and NIN.',
+      });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    user.password = await bcrypt.hash(cleanPass, salt);
+    await user.save();
+
+    return res.json({
+      message: 'Passcode updated successfully. You can now sign in with your new passcode.',
+    });
+  } catch (error) {
+    return res.status(500).json({ message: 'Error resetting passcode.', error: error.message });
+  }
+});
 
 // 1. Get Member Profile & Account Balances
 router.get('/member/profile', authMiddleware, async (req, res) => {
